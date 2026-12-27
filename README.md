@@ -7,6 +7,12 @@ A Home Assistant custom integration for **Aigostar smart bulbs** (TG7100C chipse
 
 Control your Aigostar devices directly from Home Assistant — no local flashing required. The integration communicates with the same backend as the AigoSmart app.
 
+## Optional LAN access in this fork
+
+Install the integration from [this fork's releases](https://github.com/Muulfz/ha-aigostar/releases) using the flat `aigostar.zip` asset. Keep the existing domain and back up your installed integration first.
+
+If the Home Assistant configuration directory already contains a compatible `aigostar_lan.json`, configured devices use local reads and commands first. An existing cached device record can be used during a cloud outage. Cloud fallback for reads requires an online cloud listing. Without a local configuration, the integration uses the upstream cloud client. Keep local configuration private and outside the component folder.
+
 ## Features
 
 - **Automatic device discovery** — all devices linked to your AigoSmart account are added automatically
