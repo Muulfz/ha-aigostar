@@ -10,6 +10,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from .alibaba_api import AigostarAuthError, NeedSecurityCodeError, full_login_sync
 from .const import APP_KEY, APP_SECRET, CONF_EMAIL, CONF_PASSWORD, DOMAIN
 from .coordinator import AigostarCoordinator, stored_session
+from .lan import LanError, load_config
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -21,6 +22,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data = dict(entry.data)
     email = data[CONF_EMAIL]
     password = data[CONF_PASSWORD]
+
+    try:
+        lan_configs = await hass.async_add_executor_job(
+            load_config, hass.config.path("aigostar_lan.json")
+        )
+    except (AttributeError, LanError):
+        lan_configs = {}
+        _LOGGER.warning("Aigostar LAN configuration is invalid; cloud-only mode remains active")
 
     # Reuse the session of the last run: a full login at every start can make
     # the cloud ask for an email verification code. If the cloud refuses the
@@ -38,13 +47,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 APP_SECRET,
             )
         except (NeedSecurityCodeError, AigostarAuthError) as exc:
-            raise ConfigEntryAuthFailed(
-                f"Aigostar authentication failed for {email}: {exc}"
-            ) from exc
+            if lan_configs:
+                _LOGGER.warning("Aigostar cloud unavailable; starting cached LAN devices")
+                session = {}
+            else:
+                raise ConfigEntryAuthFailed(
+                    f"Aigostar authentication failed for {email}: {exc}"
+                ) from exc
         except Exception as exc:
-            raise ConfigEntryNotReady(
-                f"Failed to connect to Aigostar cloud: {exc}"
-            ) from exc
+            if lan_configs:
+                _LOGGER.warning("Aigostar cloud unavailable; starting cached LAN devices")
+                session = {}
+            else:
+                raise ConfigEntryNotReady(
+                    f"Failed to connect to Aigostar cloud: {exc}"
+                ) from exc
 
     coordinator = AigostarCoordinator(
         hass,
@@ -55,6 +72,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         app_secret=APP_SECRET,
         session=session,
     )
+    coordinator.async_set_lan_config(lan_configs)
     await coordinator.async_config_entry_first_refresh()
 
     devices = coordinator.data or {}
@@ -83,7 +101,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id, None)
+        if coordinator is not None:
+            await hass.async_add_executor_job(coordinator.close_lan_clients)
         if not hass.data.get(DOMAIN):
             hass.services.async_remove(DOMAIN, SERVICE_SYNC)
     return unload_ok

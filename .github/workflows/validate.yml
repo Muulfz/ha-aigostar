@@ -1,11 +1,14 @@
 name: Validate
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main, dev, beta]
 
 jobs:
   hacs:
+    if: github.event_name == 'pull_request'
     name: HACS
     runs-on: ubuntu-latest
     steps:
@@ -16,6 +19,7 @@ jobs:
           ignore: brands
 
   hassfest:
+    if: github.event_name == 'pull_request'
     name: Hassfest
     runs-on: ubuntu-latest
     steps:
@@ -41,7 +45,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install pytest
-        run: pip install pytest
+      - name: Install test dependencies
+        run: pip install pytest "cryptography>=41.0.0"
       - name: Run unit tests
         run: pytest -v

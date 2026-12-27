@@ -49,6 +49,7 @@ from .const import (
     STORED_SESSION_KEYS,
 )
 from .devices import resolve_device_type
+from .lan import AlcsClient, LanError, tracker_host
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -111,7 +112,7 @@ class AigostarCoordinator(DataUpdateCoordinator[dict[str, AigostarDeviceData]]):
         password: str,
         app_key: str,
         app_secret: str,
-        session: dict[str, Any],
+        session: Mapping[str, Any] | None = None,
     ) -> None:
         kwargs: dict[str, Any] = {
             "name": DOMAIN,
@@ -130,10 +131,11 @@ class AigostarCoordinator(DataUpdateCoordinator[dict[str, AigostarDeviceData]]):
 
         # The session as the cloud last gave it. A session restored from the
         # config entry (see stored_session) carries when it was issued.
+        session = session or {}
         self._session: dict[str, Any] = {
             key: value for key, value in session.items() if key != SESSION_ISSUED_AT
         }
-        self._iot_token: str = session["iotToken"]
+        self._iot_token: str = str(session.get("iotToken") or "")
         self._refresh_token: str = session.get("refreshToken", "")
         self._identity_id: str = session.get("identityId", "")
         self._token_expire: int = int(session.get("iotTokenExpire", 7200))
@@ -144,13 +146,46 @@ class AigostarCoordinator(DataUpdateCoordinator[dict[str, AigostarDeviceData]]):
         self._token_lock = asyncio.Lock()
         self._last_refresh_failure_mono: float | None = None
         self._last_refresh_error: Exception | None = None
+        self._lan_clients: dict[str, AlcsClient] = {}
+        self._lan_devices: dict[str, dict[str, Any]] = {}
         # The iotToken the last successful refresh issued, and whether the
         # device list refused a token a refresh had just issued at the last
         # poll (see _async_call_with_auth_retry: refused at two polls in a row,
         # it means a full login)
         self._refreshed_token: str | None = None
         self._refreshed_token_refused = False
-        self._async_store_session()
+        if self._iot_token:
+            self._async_store_session()
+
+    def async_set_lan_config(self, configs: Mapping[str, dict[str, Any]]) -> None:
+        """Set LAN clients from the validated legacy aigostar_lan.json schema."""
+        self._lan_clients.clear()
+        self._lan_devices = {}
+        for iot_id, config in configs.items():
+            self._lan_devices[iot_id] = dict(config["device"])
+
+            def resolve_host(config: dict[str, Any] = config) -> str:
+                return tracker_host(
+                    self.hass.states.get(config["tracker_entity_id"]), config["mac"]
+                )
+
+            self._lan_clients[iot_id] = AlcsClient(config, resolve_host)
+
+    def close_lan_clients(self) -> None:
+        """Release open sockets when the entry is unloaded."""
+        for client in self._lan_clients.values():
+            client.close()
+        self._lan_clients.clear()
+
+    async def _async_lan_properties(self, iot_id: str) -> dict[str, Any] | None:
+        client = self._lan_clients.get(iot_id)
+        if client is None:
+            return None
+        try:
+            return await self.hass.async_add_executor_job(client.get_properties_sync)
+        except (LanError, OSError, ValueError, TypeError, KeyError) as exc:
+            _LOGGER.debug("Aigostar [%s] LAN read unavailable: %s", iot_id, type(exc).__name__)
+            return None
 
     # ------------------------------------------------------------------
     # IoT gateway
@@ -268,6 +303,8 @@ class AigostarCoordinator(DataUpdateCoordinator[dict[str, AigostarDeviceData]]):
 
     async def _async_ensure_valid_token(self) -> None:
         """Proactively renew iotToken before expiration, respecting failure cooldown."""
+        if not self._iot_token:
+            return
         if time.time() - self._token_created < self._token_expire - TOKEN_REFRESH_MARGIN_SECONDS:
             return
         if self._in_refresh_cooldown():
@@ -417,10 +454,16 @@ class AigostarCoordinator(DataUpdateCoordinator[dict[str, AigostarDeviceData]]):
         sem: asyncio.Semaphore,
         iot_id: str,
         prev_props: dict[str, Any],
+        cloud_online: bool = True,
     ) -> tuple[str, bool, dict[str, Any]]:
         """Fetch TSL properties for a device reported online by listBindingByAccount."""
         async with sem:
             try:
+                lan_props = await self._async_lan_properties(iot_id)
+                if lan_props is not None:
+                    return iot_id, True, lan_props
+                if not cloud_online or not self._iot_token:
+                    return iot_id, False, prev_props
                 props = await self._async_call_with_auth_retry(
                     get_device_properties_sync,
                     iot_id,
@@ -443,7 +486,10 @@ class AigostarCoordinator(DataUpdateCoordinator[dict[str, AigostarDeviceData]]):
         await self._async_ensure_valid_token()
         poll_started = time.monotonic()
 
+        cloud_available = bool(self._iot_token)
         try:
+            if not self._iot_token:
+                raise RuntimeError("cloud session unavailable")
             # The device list is the call that proves the session: if even a
             # freshly refreshed token is refused here at two polls in a row (at
             # once at the first refresh), it ends in a full login
@@ -456,14 +502,24 @@ class AigostarCoordinator(DataUpdateCoordinator[dict[str, AigostarDeviceData]]):
             # The list took the token: a refusal at an earlier poll was a passing one
             self._refreshed_token_refused = False
         except (AigostarAuthError, NeedSecurityCodeError) as exc:
-            if self.data is None:
+            if self._lan_clients:
+                _LOGGER.warning("Aigostar cloud unavailable; using cached LAN devices")
+                devices = list(self._lan_devices.values())
+                cloud_available = False
+            elif self.data is None:
                 # First refresh, at setup: the stored session was refused and so
                 # was a new login. Fail as a login refused at setup does, instead
                 # of retrying the login at every setup retry.
                 raise ConfigEntryAuthFailed(f"Aigostar authentication failed: {exc}") from exc
-            raise UpdateFailed(f"Error communicating with Alibaba Cloud IoT: {exc}") from exc
+            else:
+                raise UpdateFailed(f"Error communicating with Alibaba Cloud IoT: {exc}") from exc
         except Exception as exc:
-            raise UpdateFailed(f"Error communicating with Alibaba Cloud IoT: {exc}") from exc
+            if self._lan_clients:
+                _LOGGER.warning("Aigostar cloud unavailable; using cached LAN devices")
+                devices = list(self._lan_devices.values())
+                cloud_available = False
+            else:
+                raise UpdateFailed(f"Error communicating with Alibaba Cloud IoT: {exc}") from exc
 
         prev_data: dict[str, AigostarDeviceData] = self.data or {}
         sem = asyncio.Semaphore(MAX_CONCURRENT_PROPERTY_POLLS)
@@ -476,10 +532,11 @@ class AigostarCoordinator(DataUpdateCoordinator[dict[str, AigostarDeviceData]]):
             if not iot_id:
                 continue
             valid_devices.append(dev)
-            if dev.get("status") == DEVICE_STATUS_ONLINE:
+            cloud_online = cloud_available and dev.get("status") == DEVICE_STATUS_ONLINE
+            if iot_id in self._lan_clients or cloud_online:
                 prev_props = prev_data[iot_id].properties if iot_id in prev_data else {}
                 online_tasks.append(
-                    self._async_fetch_online_properties(sem, iot_id, prev_props)
+                    self._async_fetch_online_properties(sem, iot_id, prev_props, cloud_online)
                 )
 
         fetched_map: dict[str, tuple[bool, dict[str, Any]]] = {}
@@ -570,6 +627,17 @@ class AigostarCoordinator(DataUpdateCoordinator[dict[str, AigostarDeviceData]]):
     ) -> bool:
         """Send TSL properties to a device. Returns False if the device is offline/unreachable."""
         try:
+            client = self._lan_clients.get(iot_id)
+            if client is not None:
+                try:
+                    await self.hass.async_add_executor_job(client.set_properties_sync, items)
+                    if self.data and iot_id in self.data:
+                        self.data[iot_id].online = True
+                    return True
+                except (LanError, OSError, ValueError, TypeError, KeyError) as exc:
+                    _LOGGER.debug("Aigostar [%s] LAN command unavailable: %s", iot_id, type(exc).__name__)
+            if not self._iot_token:
+                raise LanError("lan_and_cloud_unavailable")
             await self._async_call_with_auth_retry(
                 set_device_properties_sync,
                 iot_id,
